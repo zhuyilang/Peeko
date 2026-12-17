@@ -13,6 +13,9 @@ data/
 *.db-wal
 *.db-shm
 
+# Raw un-cutout art drafts
+assets/huohuo/raw/
+
 # Logs & OS / IDE files
 *.log
 .DS_Store

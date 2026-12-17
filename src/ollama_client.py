@@ -11,6 +11,7 @@ from typing import Optional
 import httpx
 
 from config import PetConfig
+from persona import HUOHUO_PERSONA, parse_chat_reply, scrub_text, strip_stage_directions
 
 
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
@@ -33,6 +34,7 @@ class ChatReply:
     content: str
     elapsed_seconds: float
     used_vision: bool
+    mood: str = "idle"
     thinking_preview: str = ""
 
 
@@ -103,6 +105,8 @@ def _parse_screen_analysis(text: str, elapsed: float) -> ScreenAnalysis:
         summary = flat[:80] if flat else "屏幕画面记录"
     if comment in {"无", "无。", "暂无", "None", "-"}:
         comment = ""
+    elif comment:
+        comment = strip_stage_directions(comment)
 
     return ScreenAnalysis(
         summary=summary,
@@ -121,7 +125,10 @@ class OllamaPetClient:
     def __init__(self, config: PetConfig) -> None:
         self.config = config
         self.inference_lock = threading.Lock()
-        self._client = httpx.Client(base_url=config.ollama_base_url, timeout=180.0)
+        # 本地 Ollama 必须禁用系统代理(trust_env=False)，避免开代理时访问 127.0.0.1 报 502
+        self._client = httpx.Client(
+            base_url=config.ollama_base_url, timeout=180.0, trust_env=False
+        )
 
     def close(self) -> None:
         self._client.close()
@@ -208,7 +215,8 @@ class OllamaPetClient:
         if not acquired:
             return None
         try:
-            extra_ctx = f"\n上一次看到的画面是：{last_summary}" if last_summary else ""
+            extra_ctx = f"\n上一次看到的画面是：{scrub_text(last_summary, 90)}" if last_summary else ""
+            safe_window = scrub_text(window_hint, 140)
             app_type_line = (
                 "\n软件类型：<根据真实界面判断，从[开发工具/AI工具/浏览器/视频播放/音乐播放/办公学习/聊天社交/创作工具/游戏/系统工具/其他]选一个>|<10字内说明这个软件的用途；若界面看不清写“未知”>"
                 if ask_app_type
@@ -216,12 +224,12 @@ class OllamaPetClient:
             )
             line_count = "4" if ask_app_type else "3"
             prompt = (
-                f"你是一只叫“{self.config.pet_name}”的桌面宠物，正在观察主人的电脑屏幕。\n"
-                f"当前前台软件：{window_hint}{extra_ctx}\n"
+                f"{HUOHUO_PERSONA}\n"
+                f"你现在正蹲在主人电脑桌面上观察屏幕。当前前台软件：{safe_window}{extra_ctx}\n"
                 f"请严格根据图片里真正看到的界面内容，按以下{line_count}行格式输出中文（不要猜没看到的内容，不要念.exe后缀）：\n"
                 "摘要：<30字以内客观记录主人在看/做什么，尽量保留作品名、网页标题或界面主题>\n"
                 "关键词：<3到5个中文关键词，用逗号分隔>\n"
-                f"吐槽：<15到30字的可爱自然搭话；如果和上次画面差不多或很普通就写“无”>{app_type_line}"
+                f"吐槽：<15到32字，以胆小可爱的藿藿口吻直接说一句自然搭话，禁止使用括号描写动作神态；如果画面很普通就写“无”>{app_type_line}"
             )
             messages = [
                 {
@@ -255,15 +263,17 @@ class OllamaPetClient:
         """与用户对话。默认纯文本秒回，附带 image_b64 时结合实时截屏回答。"""
         with self.inference_lock:
             unknown_hint = (
-                "（注意：这个软件你还不认识，千万别猜它是游戏，顺口好奇问主人它是干嘛用的就行）"
+                "（注意：这个软件你还不认识，千万别猜它是游戏，顺口怯生生问主人它是干嘛用的就行）"
                 if app_is_unknown and not image_b64
                 else ""
             )
+            safe_window = scrub_text(window_hint, 140)
+            safe_memory = scrub_text(memory_context, 420) if memory_context else "暂时还没有看屏记忆。"
             system_prompt = (
-                f"你是住在主人桌面上的可爱小猫桌宠“{self.config.pet_name}”。"
-                "直接用1~2句自然中文口语和主人聊天，不要解释规则，不要念.exe后缀，没看到的内容别瞎编。\n"
-                f"主人当前打开的软件：{window_hint}{unknown_hint}\n"
-                f"你记得的事：{memory_context or '暂时还没有看屏记忆。'}"
+                f"{HUOHUO_PERSONA}\n"
+                "直接用1~2句自然中文口语回复主人，只说直接说出口的话，绝对不要用括号描写动作、表情或神态，不要解释规则，不要念.exe后缀，没看到的内容别瞎编。\n"
+                f"主人当前打开的软件：{safe_window}{unknown_hint}\n"
+                f"你记得的事：{safe_memory}"
             )
             messages: list[dict] = [{"role": "system", "content": system_prompt}]
             for turn in recent_history[-6:]:
@@ -287,16 +297,14 @@ class OllamaPetClient:
                 answer_prefix="回复：",
             )
             cleaned = _clean_response_text(content, thinking)
-            cleaned = re.sub(
-                rf"^(?:回复|答|{re.escape(self.config.pet_name)})\s*[:：]\s*",
-                "",
-                cleaned,
-            ).strip()
-            if not cleaned:
-                cleaned = "唔……我刚才走神了，你能再问我一次吗？"
+            parsed_text, mood = parse_chat_reply(cleaned, pet_name=self.config.pet_name)
+            if not parsed_text:
+                parsed_text = "呜……刚才一紧张脑袋空白了，能再跟我说一次吗？"
+                mood = "scared"
             return ChatReply(
-                content=cleaned,
+                content=parsed_text,
                 elapsed_seconds=elapsed,
                 used_vision=bool(image_b64),
+                mood=mood or "happy",
                 thinking_preview=thinking[:160],
             )

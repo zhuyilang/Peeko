@@ -21,23 +21,25 @@ from screen_probe import image_to_jpeg_base64  # noqa: E402
 def test_qt_ui_offscreen() -> None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from PySide6.QtWidgets import QApplication
-    from pet_ui import ChatMemoryDialog, SpeechBubble, create_pet_tray_icon
+    from config import ASSETS_DIR
+    from pet_ui import ChatMemoryDialog, SpeechBubble, SpriteLibrary
 
     app = QApplication.instance() or QApplication([])
     with tempfile.TemporaryDirectory() as tmp:
         mem = MemoryStore(Path(tmp) / "ui_test.db")
         cfg = PetConfig()
-        icon = create_pet_tray_icon()
+        sprites = SpriteLibrary(ASSETS_DIR)
+        icon = sprites.tray_icon()
         assert not icon.isNull(), "托盘图标绘制失败"
         bubble = SpeechBubble()
         bubble._label.setText("测试气泡")
         bubble.adjustSize()
-        dlg = ChatMemoryDialog(cfg, mem)
+        dlg = ChatMemoryDialog(cfg, mem, sprites)
         dlg.set_status("自检状态")
         dlg.refresh_memory_lists()
         dlg.close()
         bubble.close()
-    print("[OK] PySide6 界面组件离屏初始化与绘制验证通过")
+    print(f"[OK] PySide6 界面组件离屏初始化与绘制验证通过 (已加载立绘: {len(sprites._originals)} 套)")
 
 
 def test_memory_and_ollama_e2e() -> None:

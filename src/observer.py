@@ -216,7 +216,7 @@ class ScreenObserverWorker(QThread):
 class ChatWorker(QThread):
     """异步处理单次用户对话请求，避免阻塞桌宠界面动画。"""
 
-    reply_ready = Signal(str, float, bool)  # content, elapsed, used_vision
+    reply_ready = Signal(str, float, bool, str)  # content, elapsed, used_vision, mood
     error_occurred = Signal(str)
 
     def __init__(
@@ -289,6 +289,8 @@ class ChatWorker(QThread):
             self.memory.add_chat_message(
                 "assistant", final_text, used_vision=reply.used_vision
             )
-            self.reply_ready.emit(final_text, reply.elapsed_seconds, reply.used_vision)
+            self.reply_ready.emit(
+                final_text, reply.elapsed_seconds, reply.used_vision, reply.mood
+            )
         except Exception as exc:
             self.error_occurred.emit(str(exc))

@@ -7,14 +7,20 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT_DIR / "data"
+ASSETS_DIR = ROOT_DIR / "assets" / "huohuo"
 DB_PATH = DATA_DIR / "pet_memory.db"
 
 
 @dataclass
 class PetConfig:
-    pet_name: str = "Peeko"
+    pet_name: str = "藿藿"
     ollama_base_url: str = "http://127.0.0.1:11434"
     model_name: str = "qwen3-vl:2b"
+
+    # 桌宠尺寸（支持 Ctrl + 滚轮缩放）
+    pet_size_px: int = 196
+    pet_min_size_px: int = 120
+    pet_max_size_px: int = 320
 
     # 截屏压缩参数
     screen_max_width: int = 960

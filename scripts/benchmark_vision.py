@@ -174,7 +174,7 @@ def main() -> None:
     parser.add_argument("--width", type=int, default=960, help="缩放最大宽度")
     args = parser.parse_args()
 
-    with httpx.Client() as client:
+    with httpx.Client(trust_env=False) as client:
         if args.live:
             win = get_active_window()
             window_hint = f"{win.process_name or '未知进程'} | {win.title or '无标题'}"
