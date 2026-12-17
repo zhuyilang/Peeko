@@ -3,12 +3,49 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
+import sys
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+
+def _resolve_root_dir() -> Path:
+    """兼容源码运行与 PyInstaller 打包运行：冻结模式下根目录即 exe 所在文件夹。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def _resolve_assets_dir(root_dir: Path) -> Path:
+    external = root_dir / "assets" / "huohuo"
+    if external.is_dir():
+        return external
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        internal = Path(meipass) / "assets" / "huohuo"
+        if internal.is_dir():
+            return internal
+    return external
+
+
+def _resolve_whisper_dir(root_dir: Path) -> Path:
+    env_dir = os.environ.get("PEEKO_WHISPER_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    bundled = root_dir / "models" / "whisper"
+    if bundled.is_dir() or getattr(sys, "frozen", False):
+        return bundled
+    legacy_d = Path(r"D:\AI\whisper_models")
+    if legacy_d.is_dir():
+        return legacy_d
+    return bundled
+
+
+ROOT_DIR = _resolve_root_dir()
 DATA_DIR = ROOT_DIR / "data"
-ASSETS_DIR = ROOT_DIR / "assets" / "huohuo"
-WHISPER_MODEL_DIR = Path(r"D:\AI\whisper_models")
+ASSETS_DIR = _resolve_assets_dir(ROOT_DIR)
+WHISPER_MODEL_DIR = _resolve_whisper_dir(ROOT_DIR)
+BUNDLED_OLLAMA_EXE = ROOT_DIR / "runtime" / "ollama" / "ollama.exe"
+BUNDLED_OLLAMA_MODELS = ROOT_DIR / "models" / "ollama"
 DB_PATH = DATA_DIR / "pet_memory.db"
 
 

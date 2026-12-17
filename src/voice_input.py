@@ -58,8 +58,30 @@ def _is_valid_transcript(text: str) -> bool:
     return True
 
 
+def _windows_safe_path(path: Path) -> str:
+    """在 Windows 中文路径下优先尝试转为 8.3 短路径，避免部分原生 C++ 库打开含中文路径失败。"""
+    raw = str(path.resolve())
+    if os.name != "nt":
+        return raw
+    try:
+        raw.encode("ascii")
+        return raw
+    except UnicodeEncodeError:
+        pass
+    try:
+        import ctypes
+
+        buf = ctypes.create_unicode_buffer(1024)
+        res = ctypes.windll.kernel32.GetShortPathNameW(raw, buf, len(buf))
+        if res and res < len(buf) and buf.value:
+            return buf.value
+    except Exception:
+        pass
+    return raw
+
+
 class LocalWhisperEngine:
-    """懒加载本地 faster-whisper 识别引擎（int8 CPU，模型缓存在 D 盘）。"""
+    """懒加载本地 faster-whisper 识别引擎（int8 CPU，优先使用便携包内置离线模型）。"""
 
     def __init__(self, config: PetConfig, model_dir: Path = WHISPER_MODEL_DIR) -> None:
         self.config = config
@@ -82,13 +104,29 @@ class LocalWhisperEngine:
 
             local_bundle = self.model_dir / f"faster-whisper-{self.config.whisper_model_size}"
             if (local_bundle / "model.bin").exists():
-                self._model = WhisperModel(
-                    str(local_bundle),
-                    device="cpu",
-                    compute_type="int8",
-                    cpu_threads=4,
-                    local_files_only=True,
-                )
+                safe_bundle = _windows_safe_path(local_bundle)
+                try:
+                    self._model = WhisperModel(
+                        safe_bundle,
+                        device="cpu",
+                        compute_type="int8",
+                        cpu_threads=4,
+                        local_files_only=True,
+                    )
+                except Exception:
+                    # 若 8.3 短路径不可用且 C++ 层无法打开中文绝对路径，临时切入模型目录用 "." 加载
+                    prev_cwd = os.getcwd()
+                    try:
+                        os.chdir(local_bundle)
+                        self._model = WhisperModel(
+                            ".",
+                            device="cpu",
+                            compute_type="int8",
+                            cpu_threads=4,
+                            local_files_only=True,
+                        )
+                    finally:
+                        os.chdir(prev_cwd)
                 return
 
             try:

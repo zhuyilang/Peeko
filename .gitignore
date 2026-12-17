@@ -22,3 +22,10 @@ assets/huohuo/raw/
 Thumbs.db
 .vscode/
 .idea/
+
+# PyInstaller & portable release build artifacts
+build/
+dist/
+*.spec
+models/
+runtime/

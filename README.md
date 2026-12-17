@@ -15,9 +15,21 @@
 * **本地离线语音输入 & 持续聆听模式**：基于 `sounddevice + faster-whisper (base/int8)`，完全本地离线识别中文；支持单次点击说话，也支持一键开启 **「🎙️ 持续聆听自动回复模式」**（自适应环境底噪 + 静音自动断句 + 实时收音脉冲光环），开口说话藿藿就自动回应。
 * **本地视觉感知 + 4 层软件识别 + SQLite 记忆本**：低频抽帧 + dHash 变化检测 + PE 元数据与「软件认识本」学习（不认识的软件不瞎猜，看屏或纠正后永久记住），空闲内存低于 1.0 GB 自动跳过后台看屏保护系统流畅度。
 
-## 快速启动
+## 普通用户开箱即用（Windows 绿色免安装版）
+无需安装 Python、无需安装 Ollama、无需配置任何环境或联网：
+1. 前往本仓库右侧 **[Releases](https://github.com/zhuyilang/Peeko/releases)** 下载最新版 `Peeko-Huohuo-v1.0.0-win64-portable.zip`（已完整内置 `HuohuoPet.exe`、CPU 便携版 Ollama、`qwen3-vl:2b` 视觉模型、`faster-whisper` 离线语音模型与高清立绘）。
+2. 将压缩包完整解压到任意文件夹。
+3. 双击 **`HuohuoPet.exe`** 即可启动，关闭桌宠后内置 AI 进程会自动退出。
+
+> 建议配置：Windows 10 / 11 64 位，内存 ≥ 16 GB；所有看屏、记忆与语音识别均 100% 在本机离线完成。
+
+## 开发者源码运行与自行打包
 1. 确保 **Ollama** 已启动，且已拉取 `qwen3-vl:2b`。
 2. 双击根目录下的 `start_pet.bat` 启动桌宠；或在终端运行：
    ```powershell
    .\.venv\Scripts\python.exe src\main.py
+   ```
+3. 重新打包全内置便携 Release 压缩包：
+   ```powershell
+   .\.venv\Scripts\python.exe scripts\build_portable.py --version v1.0.0
    ```
