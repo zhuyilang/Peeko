@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT_DIR / "data"
 ASSETS_DIR = ROOT_DIR / "assets" / "huohuo"
+WHISPER_MODEL_DIR = Path(r"D:\AI\whisper_models")
 DB_PATH = DATA_DIR / "pet_memory.db"
 
 
@@ -28,17 +29,24 @@ class PetConfig:
 
     # 后台观察节流与防打扰
     observe_poll_seconds: int = 5
-    observe_vision_cooldown_seconds: int = 45
-    proactive_bubble_cooldown_seconds: int = 90
-    dhash_change_threshold: int = 10
+    observe_vision_cooldown_seconds: int = 50
+    proactive_bubble_cooldown_seconds: int = 180
+    dhash_change_threshold: int = 12
 
     # 16GB 内存保护：空闲内存低于此值时暂停后台看图
     min_free_ram_gb: float = 1.0
 
-    # 使用答案前缀预填充跳过 qwen3-vl-thinking 的冗长思考，直接秒出简短正文
-    vision_num_predict: int = 160
-    text_num_predict: int = 120
-    temperature: float = 0.55
+    # 为 qwen3-vl-thinking 原生思考留足预算，避免跳过思考导致逻辑错乱或内部独白泄漏
+    vision_num_predict: int = 720
+    text_num_predict: int = 640
+    temperature: float = 0.42
+
+    # 离线语音识别配置（faster-whisper int8，轻内存低延迟）
+    whisper_model_size: str = "base"
+    voice_sample_rate: int = 16000
+    voice_silence_seconds: float = 1.15
+    voice_max_utterance_seconds: float = 15.0
+    voice_min_speech_seconds: float = 0.35
 
     # 当聊天中出现这些关键词时，自动附带当前截屏
     vision_trigger_keywords: tuple[str, ...] = field(

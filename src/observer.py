@@ -49,6 +49,7 @@ class ScreenObserverWorker(QThread):
 
         self._last_dhash: Optional[int] = None
         self._last_window_key: str = ""
+        self._last_bubble_window_key: str = ""
         self._last_vision_ts: float = 0.0
         self._last_bubble_ts: float = 0.0
         self._last_summary: str = ""
@@ -202,12 +203,15 @@ class ScreenObserverWorker(QThread):
 
             if result.comment:
                 now2 = time.monotonic()
-                if (
-                    triggered_manually
-                    or now2 - self._last_bubble_ts
-                    >= self.config.proactive_bubble_cooldown_seconds
-                ):
+                window_switched = win_key != self._last_bubble_window_key
+                min_gap = (
+                    self.config.proactive_bubble_cooldown_seconds
+                    if window_switched
+                    else max(300, self.config.proactive_bubble_cooldown_seconds * 2)
+                )
+                if triggered_manually or (now2 - self._last_bubble_ts >= min_gap):
                     self._last_bubble_ts = now2
+                    self._last_bubble_window_key = win_key
                     self.proactive_comment.emit(result.comment)
             elif triggered_manually:
                 self.proactive_comment.emit(f"我记住啦：{result.summary}")

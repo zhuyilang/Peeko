@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import math
+import random
 import time
 from typing import Optional
 
@@ -32,11 +33,11 @@ def is_late_night(now: Optional[datetime] = None) -> bool:
 
 @dataclass(frozen=True)
 class TouchReaction:
-    event: str  # pet | poke | scared | puffed | coax | shaken | grab
+    event: str  # pet | poke | scared | puffed | coax | shaken | grab | ward_charm | daydream | flag_practice | resign_doodle
     pose: str
     duration_ms: int
-    gesture: str = ""  # hop | shiver | recoil | pop | wobble
-    particle: str = ""  # hearts | sparkles | sweat | steam
+    gesture: str = ""  # hop | recoil | pop | wobble | tilt
+    particle: str = ""  # hearts | sparkles | sweat | steam | talisman
 
 
 class TouchMoodDirector:
@@ -59,10 +60,11 @@ class TouchMoodDirector:
         self._last_rub_y: float = 0.0
         self._last_rub_ts: float = 0.0
 
-        # 久坐与熬夜关怀冷却
+        # 久坐与熬夜关怀冷却 + 原作待机小剧场节拍
         self._session_start_ts: float = time.monotonic()
         self._last_late_notice_ts: float = 0.0
         self._last_long_notice_ts: float = 0.0
+        self._next_vignette_ts: float = time.monotonic() + random.uniform(45.0, 80.0)
 
     @property
     def is_puffed(self) -> bool:
@@ -183,6 +185,36 @@ class TouchMoodDirector:
                 particle="sweat",
             )
         return None
+
+    def on_ward_charm(self) -> TouchReaction:
+        """主动请藿藿贴一张十王司镇邪符。"""
+        self.last_interact_ts = time.monotonic()
+        return TouchReaction(
+            event="ward_charm",
+            pose="watching",
+            duration_ms=3600,
+            gesture="hop",
+            particle="talisman",
+        )
+
+    def check_idle_vignette(self, now: Optional[float] = None) -> Optional[TouchReaction]:
+        """安静待机一段时间后，随机上演一个贴合原作的小动作小剧场（频率克制不打扰）。"""
+        ts = now if now is not None else time.monotonic()
+        if ts < self._next_vignette_ts or ts < self.puffed_until:
+            return None
+        # 刚互动过 20 秒内不抢戏
+        if ts - self.last_interact_ts < 20.0:
+            self._next_vignette_ts = ts + random.uniform(25.0, 45.0)
+            return None
+
+        self._next_vignette_ts = ts + random.uniform(65.0, 120.0)
+        vignettes = (
+            TouchReaction("daydream", "thinking", 3400, gesture="tilt", particle=""),
+            TouchReaction("ward_charm", "watching", 3400, gesture="pop", particle="talisman"),
+            TouchReaction("flag_practice", "happy", 3200, gesture="hop", particle="sparkles"),
+            TouchReaction("resign_doodle", "thinking", 3400, gesture="tilt", particle="sweat"),
+        )
+        return random.choice(vignettes)
 
     def check_ambient_care(self, now_dt: Optional[datetime] = None) -> Optional[str]:
         """定时检测是否需要发出深夜催睡或连续使用 2 小时休息提醒。"""

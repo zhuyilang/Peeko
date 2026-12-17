@@ -11,7 +11,14 @@ from typing import Optional
 import httpx
 
 from config import PetConfig
-from persona import HUOHUO_PERSONA, parse_chat_reply, scrub_text, strip_stage_directions
+from lore_rag import FEW_SHOT_EXAMPLES, retrieve_lore
+from persona import (
+    HUOHUO_PERSONA,
+    is_sane_screen_comment,
+    parse_chat_reply,
+    scrub_text,
+    strip_stage_directions,
+)
 
 
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
@@ -39,12 +46,15 @@ class ChatReply:
 
 
 def _clean_response_text(content: str, thinking: str = "") -> str:
-    """严格清除闭合与未闭合的 <think> 思考段，绝不把内部独白直接展示给用户。"""
+    """严格清除闭合、未闭合以及孤立的 <think>/</think> 标记，绝不把内部独白展示给用户。"""
     cleaned = _THINK_TAG_RE.sub("", content or "")
-    cleaned = _UNCLOSED_THINK_RE.sub("", cleaned).strip()
-    if cleaned:
-        return cleaned
-    return ""
+    cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
+    if "</think>" in cleaned:
+        # 若模型在正文中意外输出了孤立 </think>，取其前面已成句的正文（若为空则取后面）
+        before, after = cleaned.split("</think>", 1)
+        cleaned = before.strip() or after.strip()
+    cleaned = cleaned.replace("</think>", "").strip()
+    return cleaned
 
 
 _VALID_CATEGORIES = (
@@ -69,7 +79,14 @@ def _parse_screen_analysis(text: str, elapsed: float) -> ScreenAnalysis:
     inferred_category = ""
     inferred_description = ""
 
-    for raw_line in text.splitlines():
+    # 兼容模型把「摘要：…关键词：…吐槽：…」挤在同一行的情况，先按字段前缀强制换行
+    normalized = re.sub(
+        r"(?<!\n)\s*((?:摘要|总结|画面|内容|关键词|标签|吐槽|搭话|评论|回复|软件类型|应用类型|软件类别)\s*[:：])",
+        r"\n\1",
+        text or "",
+    )
+
+    for raw_line in normalized.splitlines():
         line = raw_line.strip().lstrip("-*• ")
         if not line:
             continue
@@ -107,6 +124,8 @@ def _parse_screen_analysis(text: str, elapsed: float) -> ScreenAnalysis:
         comment = ""
     elif comment:
         comment = strip_stage_directions(comment)
+        if not is_sane_screen_comment(comment, summary):
+            comment = ""
 
     return ScreenAnalysis(
         summary=summary,
@@ -149,24 +168,22 @@ class OllamaPetClient:
         messages: list[dict],
         num_predict: int,
         temperature: float,
-        answer_prefix: str = "回复：",
+        fallback_prefix: str = "嗯，",
+        single_line_fallback: bool = True,
     ) -> tuple[str, str, float]:
-        # 在 </think> 后预填充答案起始前缀，强制模型直接进入正文而不再重新开启 <think>
-        prefilled = list(messages) + [
-            {"role": "assistant", "content": f"<think>\n</think>\n{answer_prefix}"}
-        ]
+        # 使用 qwen3-vl:2b 原生思考模式：Ollama 会把内部思考隔离到 message.thinking，
+        # 只在 message.content 返回经过思考、逻辑连贯且不泄漏 CoT 的最终正文。
         t0 = time.perf_counter()
         payload = {
             "model": self.config.model_name,
             "stream": False,
-            "messages": prefilled,
+            "messages": list(messages),
             "options": {
                 "temperature": temperature,
                 "num_predict": num_predict,
-                "repeat_penalty": 1.18,
+                "repeat_penalty": 1.12,
                 "stop": [
                     f"\n{self.config.pet_name}：",
-                    f"{self.config.pet_name}：",
                     "\n用户：",
                     "\n主人：",
                 ],
@@ -178,25 +195,31 @@ class OllamaPetClient:
         content = (msg.get("content") or "").strip()
         thinking = (msg.get("thinking") or "").strip()
 
-        # 极端兜底：如果仍被 <think> 吃空，换用简短开口预填充快速重试一次（避免长时间思考卡顿）
+        # 极端兜底：仅当极少数情况下思考耗尽 num_predict 导致 content 为空时，
+        # 用严格单行截止的短预填充补救一次，确保绝不卡空也不泄漏多行思考过程。
         if not _clean_response_text(content, thinking):
+            stop_tokens = ["</think>", "<think>", "\n用户：", "\n主人："]
+            if single_line_fallback:
+                stop_tokens.insert(0, "\n")
             retry_prefill = list(messages) + [
-                {"role": "assistant", "content": "<think>\n</think>\n主人，"}
+                {"role": "assistant", "content": f"<think>\n</think>\n{fallback_prefix}"}
             ]
             retry_payload = {
                 "model": self.config.model_name,
                 "stream": False,
                 "messages": retry_prefill,
                 "options": {
-                    "temperature": min(temperature, 0.4),
-                    "num_predict": min(max(num_predict, 140), 220),
+                    "temperature": min(temperature, 0.35),
+                    "num_predict": 140,
+                    "repeat_penalty": 1.15,
+                    "stop": stop_tokens,
                 },
             }
             resp2 = self._client.post("/api/chat", json=retry_payload)
             resp2.raise_for_status()
             msg2 = resp2.json().get("message", {})
             c2 = (msg2.get("content") or "").strip()
-            content = f"主人，{c2}" if c2 and not c2.startswith("主人") else c2
+            content = f"{fallback_prefix}{c2}" if c2 and not c2.startswith(fallback_prefix) else c2
             thinking = (msg2.get("thinking") or "").strip()
 
         elapsed = time.perf_counter() - t0
@@ -224,12 +247,12 @@ class OllamaPetClient:
             )
             line_count = "4" if ask_app_type else "3"
             prompt = (
-                f"{HUOHUO_PERSONA}\n"
-                f"你现在正蹲在主人电脑桌面上观察屏幕。当前前台软件：{safe_window}{extra_ctx}\n"
-                f"请严格根据图片里真正看到的界面内容，按以下{line_count}行格式输出中文（不要猜没看到的内容，不要念.exe后缀）：\n"
-                "摘要：<30字以内客观记录主人在看/做什么，尽量保留作品名、网页标题或界面主题>\n"
+                "你是温柔礼貌的桌面宠物「藿藿」，正在观察主人的电脑屏幕。\n"
+                f"当前前台软件：{safe_window}{extra_ctx}\n"
+                f"请先极简确认图片里真实看到的内容（思考控制在2句话内），再严格分{line_count}行输出中文（必须符合常识和逻辑，不要瞎编，不要念.exe）：\n"
+                "摘要：<30字以内客观记录主人在看/做什么，保留作品名、网页或工具主题>\n"
                 "关键词：<3到5个中文关键词，用逗号分隔>\n"
-                f"吐槽：<15到32字，以胆小可爱的藿藿口吻直接说一句自然搭话，禁止使用括号描写动作神态；如果画面很普通就写“无”>{app_type_line}"
+                f"吐槽：<针对画面具体内容说一句温柔自然、符合逻辑的12~24字关心或感叹；禁止括号动作描写，禁止强行提怕鬼/怕黑/辞职信/尾巴；若只是普通代码、聊天或和上次差不多，直接写“无”>{app_type_line}"
             )
             messages = [
                 {
@@ -241,8 +264,9 @@ class OllamaPetClient:
             content, thinking, elapsed = self._chat_request(
                 messages=messages,
                 num_predict=self.config.vision_num_predict,
-                temperature=0.35,
-                answer_prefix="摘要：",
+                temperature=0.3,
+                fallback_prefix="摘要：",
+                single_line_fallback=False,
             )
             cleaned = _clean_response_text(content, thinking)
             if cleaned and not cleaned.startswith(("摘要", "总结")):
@@ -267,15 +291,39 @@ class OllamaPetClient:
                 if app_is_unknown and not image_b64
                 else ""
             )
-            safe_window = scrub_text(window_hint, 140)
-            safe_memory = scrub_text(memory_context, 420) if memory_context else "暂时还没有看屏记忆。"
+            safe_window = scrub_text(window_hint, 120)
+            safe_memory = scrub_text(memory_context, 360) if memory_context else ""
+            lore_hits = retrieve_lore(user_text, safe_window if image_b64 else "", max_items=2)
+            # 仅当带图、未命中个人闲聊词条、或主人主动提到电脑/屏幕/记忆/工作时才带入前台窗口与看屏记忆，
+            # 避免 2B 模型在聊个人爱好/角色话题时被英文窗口标题带偏
+            screen_related = bool(image_b64) or any(
+                kw in user_text
+                for kw in (
+                    "屏幕", "电脑", "软件", "窗口", "程序", "网页", "视频", "代码",
+                    "工作", "学习", "刚才", "之前", "记得", "记住", "在看", "在玩",
+                    "这个", "那是", "看下", "看看", "帮我",
+                )
+            )
+            context_parts: list[str] = []
+            if lore_hits:
+                context_parts.append(f"相关角色记忆（自然融入回答，不要生硬背诵）：\n{lore_hits}")
+            if screen_related or not lore_hits:
+                if safe_window:
+                    context_parts.append(
+                        f"主人电脑前台参考（仅在话题相关时提及，绝不要把主人在用的软件说成你在做）：{safe_window}{unknown_hint}"
+                    )
+                if safe_memory:
+                    context_parts.append(f"你记得的事：{safe_memory}")
+            context_block = ("\n" + "\n".join(context_parts)) if context_parts else ""
             system_prompt = (
                 f"{HUOHUO_PERSONA}\n"
-                "直接用1~2句自然中文口语回复主人，只说直接说出口的话，绝对不要用括号描写动作、表情或神态，不要解释规则，不要念.exe后缀，没看到的内容别瞎编。\n"
-                f"主人当前打开的软件：{safe_window}{unknown_hint}\n"
-                f"你记得的事：{safe_memory}"
+                "内部思考请尽量简短（1~2句话想完立刻回复）。\n"
+                "最终回复只输出1~2句自然中文口语，绝对不要用括号描写动作、表情或神态，不要解释规则，不要照念英文窗口标题或.exe后缀，没看到的内容别瞎编。"
+                f"{context_block}"
             )
             messages: list[dict] = [{"role": "system", "content": system_prompt}]
+            # 注入 Few-Shot 示范对话，零训练即可让 2B 模型稳定保持纯藿藿语气
+            messages.extend(FEW_SHOT_EXAMPLES)
             for turn in recent_history[-6:]:
                 messages.append(
                     {"role": turn["role"], "content": turn["content"]}
@@ -294,7 +342,8 @@ class OllamaPetClient:
                     else self.config.text_num_predict
                 ),
                 temperature=self.config.temperature,
-                answer_prefix="回复：",
+                fallback_prefix="嗯，",
+                single_line_fallback=True,
             )
             cleaned = _clean_response_text(content, thinking)
             parsed_text, mood = parse_chat_reply(cleaned, pet_name=self.config.pet_name)

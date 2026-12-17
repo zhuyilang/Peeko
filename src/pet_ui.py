@@ -11,6 +11,7 @@ import time
 from typing import Optional
 
 import psutil
+from PIL import Image, ImageFilter
 from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
@@ -19,6 +20,7 @@ from PySide6.QtGui import (
     QCursor,
     QFont,
     QIcon,
+    QImage,
     QPainter,
     QPainterPath,
     QPen,
@@ -49,6 +51,7 @@ from lines import pick_line
 from memory_store import MemoryStore
 from observer import ChatWorker, ScreenObserverWorker
 from ollama_client import OllamaPetClient
+from voice_input import VoiceInputManager
 
 
 POSE_NAMES = (
@@ -64,7 +67,7 @@ POSE_NAMES = (
 
 @dataclass
 class Particle:
-    kind: str  # hearts | sparkles | sweat | steam
+    kind: str  # hearts | sparkles | sweat | steam | talisman
     x: float
     y: float
     vx: float
@@ -75,12 +78,12 @@ class Particle:
 
 
 class SpriteLibrary:
-    """加载 assets/huohuo/*.png 透明 Q 版立绘，并按当前尺寸缓存高质量缩放图。"""
+    """加载 assets/huohuo/*.png 高清透明 Q 版立绘，按屏幕实际物理像素 (HiDPI) 用 Lanczos 锐利缩放。"""
 
     def __init__(self, assets_dir: Path) -> None:
         self.assets_dir = assets_dir
-        self._originals: dict[str, QPixmap] = {}
-        self._scaled_cache: dict[tuple[str, int], QPixmap] = {}
+        self._originals: dict[str, Image.Image] = {}
+        self._scaled_cache: dict[tuple[str, int, int], QPixmap] = {}
         self.reload()
 
     def reload(self) -> None:
@@ -91,38 +94,49 @@ class SpriteLibrary:
         for name in POSE_NAMES:
             p = self.assets_dir / f"{name}.png"
             if p.exists():
-                pix = QPixmap(str(p))
-                if not pix.isNull():
-                    self._originals[name] = pix
+                try:
+                    with Image.open(p) as im:
+                        self._originals[name] = im.convert("RGBA")
+                except Exception:
+                    continue
 
     @property
     def has_sprites(self) -> bool:
         return "idle" in self._originals
 
-    def get(self, pose: str, target_px: int) -> Optional[QPixmap]:
+    @staticmethod
+    def _pil_to_qpixmap(img: Image.Image, dpr: float) -> QPixmap:
+        data = img.tobytes("raw", "RGBA")
+        qimg = QImage(data, img.width, img.height, img.width * 4, QImage.Format.Format_RGBA8888)
+        pix = QPixmap.fromImage(qimg.copy())
+        pix.setDevicePixelRatio(dpr)
+        return pix
+
+    def get(self, pose: str, logical_px: int, dpr: float = 1.0) -> Optional[QPixmap]:
         actual = pose if pose in self._originals else "idle"
         if actual not in self._originals:
             return None
-        key = (actual, target_px)
+        safe_dpr = max(1.0, float(dpr))
+        phys_px = max(1, int(round(logical_px * safe_dpr)))
+        dpr_key = int(round(safe_dpr * 100))
+        key = (actual, phys_px, dpr_key)
         if key not in self._scaled_cache:
-            self._scaled_cache[key] = self._originals[actual].scaled(
-                target_px,
-                target_px,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+            src = self._originals[actual]
+            resized = src.resize((phys_px, phys_px), Image.Resampling.LANCZOS)
+            # 缩小到桌面尺寸后仅对 RGB 做极轻微锐化，保留线稿与瞳孔高光清晰度
+            r, g, b, a = resized.split()
+            rgb = Image.merge("RGB", (r, g, b)).filter(
+                ImageFilter.UnsharpMask(radius=0.75, percent=55, threshold=2)
             )
+            r2, g2, b2 = rgb.split()
+            crisp = Image.merge("RGBA", (r2, g2, b2, a))
+            self._scaled_cache[key] = self._pil_to_qpixmap(crisp, safe_dpr)
         return self._scaled_cache[key]
 
     def tray_icon(self) -> QIcon:
-        if "idle" in self._originals:
-            return QIcon(
-                self._originals["idle"].scaled(
-                    64,
-                    64,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
+        pix = self.get("idle", 64, dpr=1.0)
+        if pix is not None:
+            return QIcon(pix)
         return create_fallback_tray_icon()
 
 
@@ -238,6 +252,8 @@ class ChatMemoryDialog(QDialog):
     send_requested = Signal(str, bool)  # text, force_vision
     manual_observe_requested = Signal()
     auto_observe_toggled = Signal(bool)
+    voice_once_requested = Signal()
+    continuous_voice_toggled = Signal(bool)
 
     def __init__(
         self,
@@ -268,6 +284,9 @@ class ChatMemoryDialog(QDialog):
             QPushButton:disabled { background: #22302C; color: #6F8B82; }
             QPushButton#visionBtn { background: #3F5E8C; }
             QPushButton#visionBtn:hover { background: #4F74AB; }
+            QPushButton#voiceBtn { background: #2F6660; }
+            QPushButton#voiceBtn:hover { background: #3B7D76; }
+            QPushButton#voiceBtn[recording="true"] { background: #B84255; }
             QPushButton#dangerBtn { background: #7A303E; }
             QPushButton#dangerBtn:hover { background: #963B4C; }
             QListWidget { background: #111817; border: 1px solid #263E37; border-radius: 8px; color: #DEEEE8; font-size: 12px; }
@@ -284,7 +303,7 @@ class ChatMemoryDialog(QDialog):
         # 顶部头像 + 状态栏
         top_row = QHBoxLayout()
         avatar_lbl = QLabel()
-        avatar_pix = sprites.get("idle", 42)
+        avatar_pix = sprites.get("idle", 42, dpr=self.devicePixelRatioF())
         if avatar_pix:
             avatar_lbl.setPixmap(avatar_pix)
             avatar_lbl.setFixedSize(44, 44)
@@ -299,6 +318,11 @@ class ChatMemoryDialog(QDialog):
         self.auto_obs_cb.setChecked(True)
         self.auto_obs_cb.toggled.connect(self.auto_observe_toggled.emit)
         top_row.addWidget(self.auto_obs_cb)
+
+        self.cont_voice_cb = QCheckBox("🎙️ 持续聆听")
+        self.cont_voice_cb.setToolTip("开启后藿藿会持续听你说话并自动回应（本地离线识别）")
+        self.cont_voice_cb.toggled.connect(self.continuous_voice_toggled.emit)
+        top_row.addWidget(self.cont_voice_cb)
         root.addLayout(top_row)
 
         # 标签页
@@ -333,6 +357,12 @@ class ChatMemoryDialog(QDialog):
         )
         self.input_box.returnPressed.connect(lambda: self._emit_send(force_vision=False))
         input_row.addWidget(self.input_box, 1)
+
+        self.voice_btn = QPushButton("🎤 语音")
+        self.voice_btn.setObjectName("voiceBtn")
+        self.voice_btn.setToolTip("点击开始说话，说完停顿或再点一次即可自动识别并发送")
+        self.voice_btn.clicked.connect(self.voice_once_requested.emit)
+        input_row.addWidget(self.voice_btn)
 
         self.send_btn = QPushButton("发送")
         self.send_btn.clicked.connect(lambda: self._emit_send(force_vision=False))
@@ -417,6 +447,23 @@ class ChatMemoryDialog(QDialog):
         self.send_btn.setDisabled(busy)
         self.send_vision_btn.setDisabled(busy)
         self.input_box.setDisabled(busy)
+
+    def set_voice_mode_ui(self, mode: str) -> None:
+        is_once = mode == "push_once"
+        is_cont = mode == "continuous"
+        if is_once:
+            self.voice_btn.setText("⏹ 停止")
+        elif is_cont:
+            self.voice_btn.setText("🎙️ 聆听中")
+        else:
+            self.voice_btn.setText("🎤 语音")
+        self.voice_btn.setProperty("recording", is_once or is_cont)
+        self.voice_btn.style().unpolish(self.voice_btn)
+        self.voice_btn.style().polish(self.voice_btn)
+        if self.cont_voice_cb.isChecked() != is_cont:
+            self.cont_voice_cb.blockSignals(True)
+            self.cont_voice_cb.setChecked(is_cont)
+            self.cont_voice_cb.blockSignals(False)
 
     def _emit_send(self, force_vision: bool) -> None:
         text = self.input_box.text().strip()
@@ -594,6 +641,8 @@ class DesktopPetWindow(QWidget):
         self._last_physics_ts: float = 0.0
         self._bounce_squash: float = 0.0
         self._active_chat_worker: Optional[ChatWorker] = None
+        self._voice_listening: bool = False
+        self._voice_level: float = 0.0
 
         # 气泡与对话抽屉
         self.bubble = SpeechBubble()
@@ -603,6 +652,8 @@ class DesktopPetWindow(QWidget):
         self.chat_dialog.send_requested.connect(self._handle_user_chat)
         self.chat_dialog.manual_observe_requested.connect(self.trigger_peek_now)
         self.chat_dialog.auto_observe_toggled.connect(self._toggle_auto_observe)
+        self.chat_dialog.voice_once_requested.connect(self._toggle_voice_once)
+        self.chat_dialog.continuous_voice_toggled.connect(self._toggle_continuous_voice)
 
         # 后台观察线程
         self.observer = ScreenObserverWorker(config, client, memory)
@@ -610,6 +661,16 @@ class DesktopPetWindow(QWidget):
         self.observer.status_text_changed.connect(self.chat_dialog.set_status)
         self.observer.observation_saved.connect(self._on_observation_saved)
         self.observer.proactive_comment.connect(self._on_proactive_comment)
+
+        # 本地离线语音输入线程（未开启语音时休眠零开销）
+        self.voice = VoiceInputManager(config)
+        self.voice.transcript_ready.connect(self._on_voice_transcript)
+        self.voice.status_changed.connect(self.chat_dialog.set_status)
+        self.voice.listening_active_changed.connect(self._on_voice_listening_changed)
+        self.voice.speech_level_changed.connect(self._on_voice_level_changed)
+        self.voice.mode_changed.connect(self._on_voice_mode_changed)
+        self.voice.error_occurred.connect(self._on_voice_error)
+        self.voice.start()
 
         # 动画定时器 (~30 FPS，低开销丝滑呼吸/手势/粒子)
         self._anim_timer = QTimer(self)
@@ -689,7 +750,13 @@ class DesktopPetWindow(QWidget):
     def _apply_reaction(self, reaction: TouchReaction, speak: bool = True) -> None:
         self._override_pose(reaction.pose, reaction.duration_ms)
         if reaction.gesture:
-            ms_map = {"hop": 560, "shiver": 680, "recoil": 420, "pop": 300, "wobble": 1400}
+            ms_map = {
+                "hop": 540,
+                "recoil": 400,
+                "pop": 300,
+                "wobble": 1200,
+                "tilt": 1600,
+            }
             self._play_gesture(reaction.gesture, ms_map.get(reaction.gesture, 500))
         if reaction.particle:
             self._spawn_particles(reaction.particle, count=5)
@@ -711,9 +778,22 @@ class DesktopPetWindow(QWidget):
         act_pat.triggered.connect(self._pat_head_action)
         menu.addAction(act_pat)
 
+        act_ward = QAction("🧿 请藿藿贴张镇邪符", self)
+        act_ward.triggered.connect(self._ward_charm_action)
+        menu.addAction(act_ward)
+
         act_peek = QAction("📜 立即举符纸看屏", self)
         act_peek.triggered.connect(self.trigger_peek_now)
         menu.addAction(act_peek)
+
+        act_voice_once = QAction("🎤 语音说一句", self)
+        act_voice_once.triggered.connect(self._toggle_voice_once)
+        menu.addAction(act_voice_once)
+
+        self.act_cont_voice = QAction("🎙️ 持续聆听自动回复", self)
+        self.act_cont_voice.setCheckable(True)
+        self.act_cont_voice.toggled.connect(self._toggle_continuous_voice)
+        menu.addAction(self.act_cont_voice)
 
         self.act_auto = QAction("👁️ 自动看屏（每45秒变化触发）", self)
         self.act_auto.setCheckable(True)
@@ -769,6 +849,11 @@ class DesktopPetWindow(QWidget):
         if reaction:
             self._apply_reaction(reaction)
 
+    def _ward_charm_action(self) -> None:
+        if self.act_sleep.isChecked():
+            self.act_sleep.setChecked(False)
+        self._apply_reaction(self.director.on_ward_charm())
+
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
             QSystemTrayIcon.ActivationReason.Trigger,
@@ -787,6 +872,7 @@ class DesktopPetWindow(QWidget):
         if self.act_sleep.isChecked():
             self.act_sleep.setChecked(False)
         self._override_pose("watching", 3000)
+        self._spawn_particles("talisman", count=4)
         self.bubble.show_message(pick_line("peek_start"), self, duration_ms=6500)
         if not self.observer.isRunning():
             self.observer.start()
@@ -801,6 +887,7 @@ class DesktopPetWindow(QWidget):
 
     def _toggle_sleep(self, sleeping: bool) -> None:
         self.observer.set_sleeping(sleeping)
+        self.voice.set_sleeping(sleeping)
         if sleeping:
             self._override_state = None
             self._set_base_state("sleep")
@@ -810,6 +897,72 @@ class DesktopPetWindow(QWidget):
             self._override_pose("happy", 2200)
             self._play_gesture("hop", 520)
             self.bubble.show_message(pick_line("wake"), self, duration_ms=5000)
+
+    # --- 语音输入与持续聆听回调 ---
+    def _toggle_voice_once(self) -> None:
+        if self.act_sleep.isChecked():
+            self.act_sleep.setChecked(False)
+        cur = self.voice.mode
+        if cur == "push_once":
+            self.voice.finish_once()
+        elif cur == "continuous":
+            self._toggle_continuous_voice(False)
+        else:
+            self._override_pose("watching", 2500)
+            self.bubble.show_message("我在听呢，请说吧……", self, duration_ms=4000)
+            self.voice.start_once()
+
+    def _toggle_continuous_voice(self, enabled: bool) -> None:
+        if enabled and self.act_sleep.isChecked():
+            self.act_sleep.setChecked(False)
+        if self.act_cont_voice.isChecked() != enabled:
+            self.act_cont_voice.blockSignals(True)
+            self.act_cont_voice.setChecked(enabled)
+            self.act_cont_voice.blockSignals(False)
+        self.voice.set_continuous_mode(enabled)
+        if enabled:
+            self._override_pose("happy", 2200)
+            self.bubble.show_message(
+                "好呀，持续聆听模式打开啦！你直接开口说话，藿藿听到就会回应你。",
+                self,
+                duration_ms=6000,
+            )
+        else:
+            self.bubble.show_message("持续聆听已关闭，需要时再叫我哦。", self, duration_ms=4000)
+
+    def _on_voice_mode_changed(self, mode: str) -> None:
+        self.chat_dialog.set_voice_mode_ui(mode)
+        is_cont = mode == "continuous"
+        if self.act_cont_voice.isChecked() != is_cont:
+            self.act_cont_voice.blockSignals(True)
+            self.act_cont_voice.setChecked(is_cont)
+            self.act_cont_voice.blockSignals(False)
+
+    def _on_voice_listening_changed(self, active: bool) -> None:
+        self._voice_listening = active
+        if not active:
+            self._voice_level = 0.0
+        self.update()
+
+    def _on_voice_level_changed(self, level: float) -> None:
+        self._voice_level = level
+        if self._voice_listening:
+            self.update()
+
+    def _on_voice_transcript(self, text: str) -> None:
+        if self._active_chat_worker and self._active_chat_worker.isRunning():
+            return
+        use_vision = False
+        if self.chat_dialog.smart_vision_cb.isChecked():
+            if any(k in text for k in self.config.vision_trigger_keywords):
+                use_vision = True
+        tag = "🎤 语音 + 👀 截屏" if use_vision else "🎤 语音"
+        self.chat_dialog.append_chat_line("你", text, tag=tag)
+        self._handle_user_chat(text, use_vision)
+
+    def _on_voice_error(self, err: str) -> None:
+        self.chat_dialog.set_status(err)
+        self.bubble.show_message(f"呜……{err}", self, duration_ms=7000)
 
     def _on_observer_state(self, state: str) -> None:
         if self._active_chat_worker and self._active_chat_worker.isRunning():
@@ -828,6 +981,7 @@ class DesktopPetWindow(QWidget):
     def _handle_user_chat(self, user_text: str, use_vision: bool) -> None:
         if self._active_chat_worker and self._active_chat_worker.isRunning():
             return
+        self.voice.set_paused_for_reply(True)
         self.chat_dialog.set_busy(True)
         self._set_base_state("watching" if use_vision else "thinking")
         hint = "举着符纸看屏幕中（约25秒）..." if use_vision else "翻小本本回忆中..."
@@ -850,6 +1004,7 @@ class DesktopPetWindow(QWidget):
     def _on_chat_reply(
         self, content: str, elapsed: float, used_vision: bool, mood: str
     ) -> None:
+        self.voice.set_paused_for_reply(False)
         self.chat_dialog.set_busy(False)
         tag = f"{'👀 看屏' if used_vision else '⚡ 记忆'} · {elapsed:.1f}s"
         self.chat_dialog.append_chat_line(self.config.pet_name, content, tag=tag)
@@ -871,6 +1026,7 @@ class DesktopPetWindow(QWidget):
         self.bubble.show_message(content, self, duration_ms=10500)
 
     def _on_chat_error(self, err: str) -> None:
+        self.voice.set_paused_for_reply(False)
         self.chat_dialog.set_busy(False)
         self.chat_dialog.append_chat_line("系统", f"调用 Ollama 失败：{err}")
         self.chat_dialog.set_status("推理出错，请检查 Ollama 是否运行")
@@ -1117,7 +1273,14 @@ class DesktopPetWindow(QWidget):
         )
         act_chat = menu.addAction("💬 打开对话 / 记忆本")
         act_pat = menu.addAction("🤚 摸摸藿藿的头")
+        act_ward = menu.addAction("🧿 请藿藿贴张镇邪符")
         act_peek = menu.addAction("📜 立即举符纸看屏")
+        act_voice_once = menu.addAction(
+            "⏹ 结束当前语音输入" if self.voice.mode == "push_once" else "🎤 语音说一句"
+        )
+        act_cont_voice = menu.addAction(
+            "🔇 关闭持续聆听模式" if self.act_cont_voice.isChecked() else "🎙️ 开启持续聆听模式"
+        )
         act_auto = menu.addAction(
             "⏸️ 暂停自动看屏" if self.act_auto.isChecked() else "▶️ 开启自动看屏"
         )
@@ -1132,8 +1295,14 @@ class DesktopPetWindow(QWidget):
             self.open_chat_dialog()
         elif chosen == act_pat:
             self._pat_head_action()
+        elif chosen == act_ward:
+            self._ward_charm_action()
         elif chosen == act_peek:
             self.trigger_peek_now()
+        elif chosen == act_voice_once:
+            self._toggle_voice_once()
+        elif chosen == act_cont_voice:
+            self._toggle_continuous_voice(not self.act_cont_voice.isChecked())
         elif chosen == act_auto:
             self._toggle_auto_observe(not self.act_auto.isChecked())
         elif chosen == act_sleep:
@@ -1149,6 +1318,19 @@ class DesktopPetWindow(QWidget):
         self._tick += 1
 
         self.director.decay_mood(dt)
+        # 仅在完全空闲且未休眠、未拖拽、未聊天、无气泡遮挡时偶尔触发原作风小剧场
+        if (
+            self._base_state == "idle"
+            and self._override_state is None
+            and not self._dragging
+            and not self._physics_timer.isActive()
+            and not self.act_sleep.isChecked()
+            and not self.bubble.isVisible()
+            and not (self._active_chat_worker and self._active_chat_worker.isRunning())
+        ):
+            vignette = self.director.check_idle_vignette(now)
+            if vignette is not None:
+                self._apply_reaction(vignette, speak=True)
         self._sync_pose_transition()
 
         if abs(self._bounce_squash) > 0.005:
@@ -1194,6 +1376,8 @@ class DesktopPetWindow(QWidget):
             return -4.0 * hump, -3.0 * hump, -3.0 * hump, 0.03 * hump
         if self._gesture_name == "pop":
             return 0.0, 0.0, 0.0, 0.03 * hump
+        if self._gesture_name == "tilt":
+            return 0.0, 0.0, 6.5 * hump, 0.0
         if self._gesture_name == "wobble":
             return 0.0, 0.0, math.sin(p * math.pi * 2) * 8.0 * (1.0 - p), 0.0
         return 0.0, 0.0, 0.0, 0.0
@@ -1231,6 +1415,7 @@ class DesktopPetWindow(QWidget):
         p.translate(-cx, -pivot_y)
 
         if self.sprites.has_sprites:
+            dpr = self.devicePixelRatioF()
             sprite_px = int(self.width() * 0.94)
             dx = (self.width() - sprite_px) // 2
             dy = (self.height() - sprite_px) // 2
@@ -1239,7 +1424,7 @@ class DesktopPetWindow(QWidget):
             raw_f = min(1.0, (now - self._fade_start) / 0.26) if self._prev_pose else 1.0
             fade = raw_f * raw_f * (3.0 - 2.0 * raw_f)
             if raw_f < 1.0 and self._prev_pose:
-                prev_pix = self.sprites.get(self._prev_pose, sprite_px)
+                prev_pix = self.sprites.get(self._prev_pose, sprite_px, dpr=dpr)
                 if prev_pix:
                     old_scale = 1.0 - 0.03 * fade
                     p.save()
@@ -1249,7 +1434,7 @@ class DesktopPetWindow(QWidget):
                     p.setOpacity(1.0 - fade)
                     p.drawPixmap(dx, dy, prev_pix)
                     p.restore()
-            cur_pix = self.sprites.get(pose, sprite_px)
+            cur_pix = self.sprites.get(pose, sprite_px, dpr=dpr)
             if cur_pix:
                 new_scale = 0.96 + 0.04 * fade if raw_f < 1.0 else 1.0
                 p.save()
@@ -1265,8 +1450,30 @@ class DesktopPetWindow(QWidget):
 
         p.restore()
 
-        # 绘制浮动粒子特效（爱心 / 星星 / 汗滴 / 气鼓鼓小蒸汽）
+        # 绘制浮动粒子特效（爱心 / 星星 / 汗滴 / 气鼓鼓小蒸汽 / 迷你黄符纸）
         self._paint_particles(p, now)
+
+        # 语音聆听状态脉冲光环指示器（持续聆听/收音时右上角轻柔提示）
+        if self._voice_listening:
+            ix = self.width() - 22.0
+            iy = 20.0
+            pulse = 1.0 + self._voice_level * 0.9 + 0.15 * math.sin(t * 5.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            ring_color = (
+                QColor(235, 92, 110, 75)
+                if self.voice.mode == "push_once"
+                else QColor(62, 224, 168, 75)
+            )
+            core_color = (
+                QColor("#E85D70")
+                if self.voice.mode == "push_once"
+                else QColor("#36D9A0")
+            )
+            r_outer = 7.0 * pulse
+            p.setBrush(QBrush(ring_color))
+            p.drawEllipse(QRectF(ix - r_outer, iy - r_outer, r_outer * 2, r_outer * 2))
+            p.setBrush(QBrush(core_color))
+            p.drawEllipse(QRectF(ix - 4.5, iy - 4.5, 9.0, 9.0))
 
         # 休眠 Zzz
         if pose == "sleep":
@@ -1300,6 +1507,22 @@ class DesktopPetWindow(QWidget):
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QBrush(QColor(255, 130, 145, 210)))
                 p.drawEllipse(QRectF(pt.x, pt.y, pt.size * 0.9, pt.size * 0.85))
+            elif pt.kind == "talisman":
+                # 迷你十王司黄符纸（带朱砂红符纹）
+                tw = pt.size * 0.72
+                th = pt.size * 1.15
+                p.setPen(QPen(QColor("#8C6239"), 1.2))
+                p.setBrush(QBrush(QColor("#F9E18B")))
+                p.drawRoundedRect(QRectF(pt.x, pt.y, tw, th), 2, 2)
+                p.setPen(QPen(QColor("#D1493F"), 1.3))
+                cx_t = pt.x + tw * 0.5
+                p.drawLine(int(cx_t), int(pt.y + th * 0.22), int(cx_t), int(pt.y + th * 0.78))
+                p.drawLine(
+                    int(pt.x + tw * 0.26),
+                    int(pt.y + th * 0.42),
+                    int(pt.x + tw * 0.74),
+                    int(pt.y + th * 0.42),
+                )
         p.setOpacity(1.0)
 
     def _paint_fallback_huohuo(self, p: QPainter, pose: str, t: float) -> None:
@@ -1333,6 +1556,8 @@ class DesktopPetWindow(QWidget):
     def quit_app(self) -> None:
         self._stop_inertia()
         self._ambient_timer.stop()
+        self.voice.stop()
+        self.voice.wait(1500)
         self.observer.stop()
         self.observer.wait(1500)
         self.client.close()
